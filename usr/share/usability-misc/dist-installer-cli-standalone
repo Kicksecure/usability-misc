@@ -895,10 +895,6 @@ fi
 
 # shellcheck source=./check_runtime.bsh
 ##### SKIP duplicate source import from file /usr/libexec/helper-scripts/check_runtime.bsh
-if ! declare -F was_executed >/dev/null; then
-  printf '%s\n' "$0: ERROR: cannot source check_runtime.bsh!" >&2
-  exit 1
-fi
 
 # shellcheck disable=SC2034
 get_colors() {
@@ -1119,13 +1115,6 @@ fi
 ##       'dpkg-query' output 'install ok installed' only.
 
 ## NOTE: code duplication: Function pkg_installed is duplicated elsewhere in derivative-maker source code.
-
-## Contract: tests the dpkg WANT flag (field 1 of '${Status}', the requested
-## selection), NOT the actual install state (field 3). Consequences:
-##  - want 'install' returns 0 even when the state is half-installed / unpacked /
-##    config-files (present per policy, but not necessarily usable).
-##  - a held-but-installed package (want 'hold') returns 1 although it is installed.
-## Callers needing "usable right now" must inspect the state field themselves.
 pkg_installed() {
    ## 'local' does not break 'sh'.
    local package_name dpkg_query_output
@@ -5323,16 +5312,14 @@ get_transfer_cmd() {
 handle_exit_trap() {
   local exit_code=$?
 
-  ## Disarm traps first so a failure inside the handler cannot re-enter it.
   trap - ERR EXIT HUP INT QUIT ABRT ALRM TERM
-
-  ## Ignore SIGPIPE so the handler is not killed (141) on its own diagnostic
-  ## writes when the reader closed early (piped to 'head', pager quit); it must
-  ## still report the real exit code and run end_exit cleanup (lock, temp dir).
-  trap '' PIPE
-  ## style-ok: R-011 -- a terminal error handler must not abort on its own EPIPE writes.
+  ## style-ok: R-011 -- disabling strict mode aspects is intentional to prevent
+  ## the exit routine from crashing.
   set +o errexit
   set +o pipefail
+  ## If our stdout gets closed during exit, we will be sent a SIGPIPE. We don't
+  ## want the exit handler to die if this happens.
+  trap '' PIPE
 
   handle_exit "${exit_code}" "${BASH_LINENO[0]:-0}"
 }
@@ -6979,11 +6966,7 @@ run_installer() {
 
 if was_executed "${BASH_SOURCE[0]}"; then
   true "INFO: Running the install script because it was executed."
-  ## Enforce a single instance per user. Sourcing lockfile.sh re-execs this
-  ## script under 'flock' (held for the whole process lifetime, released
-  ## automatically on exit). LOCK_NAME keeps dist-installer-cli and its
-  ## virtualbox-installer-cli symlink mutually exclusive and stops lockfile.sh
-  ## from interpreting "${1}" as a lock key.
+  ## Re-exec under flock.
   LOCK_NAME="dist-installer-cli"
   # shellcheck source=../../../helper-scripts/usr/libexec/helper-scripts/lockfile.sh
 ##### BEGIN pasted by build-dist-installer-cli from file /usr/libexec/helper-scripts/lockfile.sh
@@ -7012,31 +6995,27 @@ true "${BASH_SOURCE[0]}: START"
 
 true "${BASH_SOURCE[0]}: INFO: FLOCKER: ${FLOCKER-}"
 
-## No fallback outside of /run/user/$EUID by design. A fallback such as /tmp or
-## a 1777 root:root dir under /run would introduce TOCTOU issues. A fallback to
-## ${HOME}/.cache would allow multiple instances of the script to run at once
-## if one instance is launched before login and another one after. Callers who
-## launch locking scripts before user login must create a /run/user/$EUID
-## directory with the proper ownership themselves.
+## No fallback outside of /run/user/EUID by design. A fallback such as /tmp or
+## a 1777 root:root dir under /run would introduce TOCTOU issues.
 flocker_runtime_dir="${XDG_RUNTIME_DIR:-/run/user/${EUID}}"
-if [ -d "${flocker_runtime_dir}" ] && [ ! -L "${flocker_runtime_dir}" ] && [ -O "${flocker_runtime_dir}" ]; then
+if [ -d "${flocker_runtime_dir}" ] && [ ! -L "${flocker_runtime_dir}" ]; then
   flocker_temp_folder="${flocker_runtime_dir}/flocker-temp-folder"
 else
-  printf '%s\n' "$0: ERROR: no per-user runtime dir with proper ownership, cannot create a lock directory!" 1>&2
+  printf '%s\n' "$0: ERROR: no per-user runtime dir, cannot create a lock directory!" 1>&2
   exit 1
 fi
 mkdir --parents -- "${flocker_temp_folder}"
-if [ -L "${flocker_temp_folder}" ] || [ ! -O "${flocker_temp_folder}" ]; then
-  printf '%s\n' "$0: ERROR: refusing unexpected symlink or non-owned directory at lock directory location '${flocker_temp_folder}'!" 1>&2
+if [ -L "${flocker_temp_folder}" ]; then
+  printf '%s\n' "$0: ERROR: refusing unexpected symlink at lock directory location '${flocker_temp_folder}'!" 1>&2
   exit 1
 fi
 
-## If lockfile.sh is called with arguments, and LOCK_NAME is not set, $1 is
-## used as the name of the lock file, and remaining arguments are the command
-## to run. LOCK_NAME exists so that lockfile.sh can be inlined into
-## dist-installer-cli without causing $1 to be interpreted as a lockfile.
+## Wrap-mode setup: an EXECUTED run with arguments treats $1 as the lock key and
+## runs the rest as a command under that key's lock (the run happens on the
+## locked pass, below). A SOURCED use (BASH_SOURCE != $0) or an executed no-arg
+## dev run leaves this off, keeping the self-lock behaviour below.
 lockfile_wrap="no"
-if [ "${BASH_SOURCE[0]}" = "${0}" ] && [ -z "${LOCK_NAME-}" ] && [ "${#}" -ge 1 ]; then
+if [ "${BASH_SOURCE[0]}" = "${0}" ] && [ "${#}" -ge 1 ]; then
   lockfile_wrap="yes"
   LOCK_NAME="${1}"
 fi
@@ -7062,32 +7041,13 @@ fi
 if [ "${FLOCKER-}" != "${0}" ]; then
   true "${BASH_SOURCE[0]}: INFO: FLOCKER set to self: no"
 
-  ## Surface a clear 'already running' message when the lock is held. This probe is
-  ## cosmetic: the authoritative lock is the exec'd 'flock' below, which exits 75
-  ## (EX_TEMPFAIL, the conventional 'resource busy, retry later' code) on conflict.
-  ## Run under 'if' so a held lock cannot abort a strict-mode (errexit/errtrace)
-  ## sourcing caller via its ERR trap -- a bare failing 'flock' here would. The exec'd
-  ## 'flock' intentionally has no '--verbose' (which would print acquire noise on every
-  ## successful run), so the message lives here. Not perfectly atomic: another instance
-  ## could acquire between this probe's release and the exec's re-acquire, but the exec
-  ## then exits 75 regardless -- only the message races, never the exit code.
-  if ! flock --exclusive --nonblock "${flocker_lockfile}" /usr/bin/true 2>/dev/null; then
-    printf '%s\n' "${0}: another instance is already running; exiting." 1>&2
-  fi
+  ## Using 'flock' with option '--verbose' but hiding stdout for the purpose of showing
+  ## 'flock: failed to get lock' error message, if applicable.
+  ## The error message is not perfectly atomic.
+  flock --verbose --exclusive --nonblock "${flocker_lockfile}" /usr/bin/true >/dev/null
+  ## But if we were to use '--verbose' below, then 'flock' would always add verbose
+  ## output even in case it was possible to acquire a lock.
 
-  ## '--close' closes the lock fd in the exec'd command, so neither the command
-  ## nor any detached child it spawns (e.g. a backgrounded GUI that outlives the
-  ## script) inherits the fd and pins the lock. The 'flock' parent keeps its own
-  ## fd and holds the lock for the whole command lifetime, releasing it the
-  ## moment the command exits.
-  ##
-  ## "${0}" is passed to flock's execvp verbatim: a path with a slash runs that
-  ## exact file (the kernel-resolved one, symlinks intact); a bare name is PATH-
-  ## searched. Do NOT pre-resolve it -- 'realpath' follows/collapses symlinks and
-  ## '..' lexically (re-exec'ing a DIFFERENT file than the kernel ran), and a
-  ## cwd-relative rewrite could run an attacker's same-named file under the
-  ## caller's privileges. A self-locking script invoked by a bare name that is not
-  ## on PATH must therefore be run via a path (e.g. './script').
   if test -o xtrace; then
     ## Code duplication. Also in xtrace.bsh function shellopts_with_xtrace.
     ## This helper intentionally avoids sourcing dependencies.
@@ -7100,9 +7060,9 @@ if [ "${FLOCKER-}" != "${0}" ]; then
         flocker_shellopts="${SHELLOPTS-}:xtrace"
         ;;
     esac
-    exec env SHELLOPTS="${flocker_shellopts}" FLOCKER="${0}" flock --conflict-exit-code 75 --close --exclusive --nonblock "${flocker_lockfile}" "${0}" "${@}"
+    exec env SHELLOPTS="${flocker_shellopts}" FLOCKER="${0}" flock --exclusive --nonblock "${flocker_lockfile}" "${0}" "${@}"
   else
-    exec env FLOCKER="${0}" flock --conflict-exit-code 75 --close --exclusive --nonblock "${flocker_lockfile}" "${0}" "${@}"
+    exec env FLOCKER="${0}" flock --exclusive --nonblock "${flocker_lockfile}" "${0}" "${@}"
   fi
   ## Never reached due to 'exec' above.
 fi
