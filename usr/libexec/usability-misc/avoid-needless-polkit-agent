@@ -12,17 +12,10 @@ if ! package-installed-check user-sysmaint-split ; then
   exit 0
 fi
 
-kernel_cmdline=''
-if [ -f /proc/cmdline ]; then
-  kernel_cmdline="$(cat /proc/cmdline)"
-elif [ -f /proc/1/cmdline ]; then
-  kernel_cmdline="$(cat /proc/1/cmdline)"
-fi
-
 polkit_agent_desktop_path='/etc/xdg/autostart/polkit-mate-authentication-agent-1.desktop'
 polkit_agent_desktop_disabled_path='/var/lib/usability-misc/polkit-mate-authentication-agent-1.desktop.disabled-by-security-misc'
 
-if [[ "$kernel_cmdline" =~ 'boot-role=sysmaint' ]]; then
+if [ "$(get-kernel-param 'boot-role')" = 'sysmaint' ]; then
   if [ -f "${polkit_agent_desktop_disabled_path}" ]; then
     mv --verbose -- "${polkit_agent_desktop_disabled_path}" "${polkit_agent_desktop_path}" || true
   fi
