@@ -1,3 +1,9 @@
+usability-misc (3:42.2-1) unstable; urgency=medium
+
+  * New upstream version (local package).
+
+ -- Patrick Schleizer <adrelanos@whonix.org>  Fri, 04 Dec 2026 14:46:27 +0000
+
 usability-misc (3:42.1-1) unstable; urgency=medium
 
   * New upstream version (local package).
